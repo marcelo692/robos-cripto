@@ -1,7 +1,7 @@
 // Investigador do Passado — testa milhares de regras de operação curta em 6 anos de história (modo de mentira)
 const http = require("http"), fs = require("fs"), path = require("path");
 const { exec } = require("child_process");
-const VERSAO = "2026-11-09.3";
+const VERSAO = "2026-12-02.1";
 const PASTA = __dirname, PORTA = 4703;
 const DADOS = path.join(PASTA, "dados"), ARQ_RES = path.join(PASTA, "investigador-resultado.json");
 const FAKE = process.env.INV_FAKE === "1";
@@ -259,11 +259,17 @@ function carteira(g, X, fracPct) {
 const SIM_ARQ = path.join(PASTA, "sim-estado.json");
 let sim = null, simTimer = null;
 try { sim = JSON.parse(fs.readFileSync(SIM_ARQ, "utf8")); } catch {}
+// versões antigas pulavam as horas com o PC desligado: se nada foi operado desde o 1º buraco, volta até ele para recuperar
+if (sim && !sim.migr) { sim.migr = 1; const p = sim.pts || []; let g0 = 0; for (let i = 1; i < p.length; i++) if (p[i][0] - p[i - 1][0] > 2 * HORA) { g0 = p[i - 1][0]; break; }
+  if (g0 && !sim.hist.some((h) => h.quando > g0) && !sim.abertas.some((a) => a.tEnt > g0 - HORA)) { const v = g0 - (g0 % HORA) - 2 * HORA; for (const par of PARES) if (sim.visto[par]) sim.visto[par] = Math.min(sim.visto[par], v); sim.pts = p.filter((q) => q[0] <= g0); } }
 const simSalvar = () => { try { fs.writeFileSync(SIM_ARQ, JSON.stringify(sim)); } catch {} };
-async function velasVivas(par) {
+async function velasVivas(par, quantas) { // velas de 1h; quantas = 1000 ou 2000 (para recuperar horas com o PC desligado)
   let erro; for (const h of ["https://api.binance.com", "https://data-api.binance.vision"]) {
-    try { const r = await fetch(`${h}/api/v3/klines?symbol=${par}USDT&interval=1h&limit=1000`, { signal: AbortSignal.timeout(15000) }); if (!r.ok) throw new Error("HTTP " + r.status);
-      const j = await r.json(); const d = { t: [], o: [], h: [], l: [], c: [] }; for (const v of j) { d.t.push(v[0]); d.o.push(+v[1]); d.h.push(+v[2]); d.l.push(+v[3]); d.c.push(+v[4]); } return d; } catch (e) { erro = e; }
+    try {
+      const pega = async (fim) => { const r = await fetch(`${h}/api/v3/klines?symbol=${par}USDT&interval=1h&limit=1000${fim ? "&endTime=" + fim : ""}`, { signal: AbortSignal.timeout(15000) }); if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); };
+      let j = await pega(); if (quantas > 1000 && j.length) j = (await pega(j[0][0] - 1)).concat(j);
+      const d = { t: [], o: [], h: [], l: [], c: [] }; for (const v of j) { d.t.push(v[0]); d.o.push(+v[1]); d.h.push(+v[2]); d.l.push(+v[3]); d.c.push(+v[4]); } return d;
+    } catch (e) { erro = e; }
   } throw erro;
 }
 function velasFalsas(par) { const d = falso(par, PARES.indexOf(par)); const n = d.c.length, a = n - 1000; return { t: d.t.slice(a), o: d.o.slice(a), h: d.h.slice(a), l: d.l.slice(a), c: d.c.slice(a) }; }
@@ -277,31 +283,65 @@ async function velasGrafico(par, tf) {
   velasCache[k] = { em: ag, v }; return v;
 }
 function simValor() { let v = sim.caixa; for (const p of sim.abertas) v += p.valor * (sim.px[p.par] / p.entrada); return v; }
+// Cada ciclo repassa, em ordem, TODAS as velas de 1h fechadas desde a última vista.
+// Se o PC ficou desligado, ele "recupera" essas horas como se estivesse ligado (até ~50 dias para trás).
+const AQUEC = 760; // velas mínimas antes de uma vela para os indicadores valerem
 async function simCiclo() {
   if (!sim || !sim.ativo) return;
   try {
-    const g = sim.g, FE = TAXA_LADO, agora = Date.now();
+    const g = sim.g, FE = TAXA_LADO, agora = Date.now(), D = {};
+    const visto0 = Math.min(...PARES.map((p) => sim.visto[p] || agora));
+    const precisa = !FAKE && agora - visto0 > 200 * HORA ? 2000 : 1000;
     for (const par of PARES) {
-      let d; try { d = FAKE ? velasFalsas(par) : await velasVivas(par); } catch (e) { sim.erro = `${par}: ${e.message}`; continue; }
-      sim.erro = null; const x = preparar(d), n = x.n, forma = FAKE || d.t[n - 1] + HORA > agora, c = forma ? n - 2 : n - 1;
-      sim.px[par] = d.c[n - 1]; sim.pares = sim.pares || {}; sim.pares[par] = { preco: d.c[n - 1], sinal: c >= 800 ? !!sinal(g, x)(c) : false, em: agora }; if (!sim.base[par]) sim.base[par] = d.c[n - 1];
-      // saídas
-      for (const p of sim.abertas.filter((q) => q.par === par)) {
-        const k0 = d.t.indexOf(p.tEnt); let saiu = null;
-        if (k0 < 0) saiu = { preco: d.c[n - 1], motivo: "perdi o rastro, saí a mercado" };
-        else for (let k = k0; k < n && !saiu; k++) {
-          if (g.s && d.l[k] <= p.entrada * (1 - g.s)) saiu = { preco: Math.min(d.o[k], p.entrada * (1 - g.s)), motivo: "stop" };
-          else if (g.tp && d.h[k] >= p.entrada * (1 + g.tp)) saiu = { preco: Math.max(d.o[k], p.entrada * (1 + g.tp)), motivo: "alvo" };
-          else if (k >= k0 + g.H - 1 && k <= c) saiu = { preco: d.c[k], motivo: "tempo" };
+      let d; try { d = FAKE ? velasFalsas(par) : await velasVivas(par, precisa); } catch (e) { sim.erro = `${par}: ${e.message}`; continue; }
+      const x = preparar(d), n = x.n, forma = FAKE || d.t[n - 1] + HORA > agora, c = forma ? n - 2 : n - 1;
+      const idx = new Map(); d.t.forEach((t, i) => idx.set(t, i));
+      D[par] = { d, x, n, c, idx, sig: sinal(g, x) };
+      sim.px[par] = d.c[n - 1]; if (!sim.base[par]) sim.base[par] = d.c[n - 1];
+    }
+    const ok = PARES.filter((p) => D[p]); if (!ok.length) { simSalvar(); return; }
+    sim.erro = ok.length < PARES.length ? sim.erro : null;
+    // horas fechadas a repassar (cada moeda começa logo depois da última vela que já viu)
+    const ini = {}; let tMin = Infinity, tMax = 0;
+    for (const p of ok) { const { d, c } = D[p], v = sim.visto[p]; ini[p] = v ? v + HORA : d.t[c]; if (ini[p] < d.t[0]) ini[p] = d.t[0]; tMin = Math.min(tMin, ini[p]); tMax = Math.max(tMax, d.t[c]); }
+    const rec0 = sim.nOps, horasPerdidas = tMax > tMin ? Math.round((tMax - tMin) / HORA) : 0;
+    const fechar = (p, preco, motivo, quando, recup) => {
+      const rec = p.valor * (preco / p.entrada) * (1 - FE); sim.caixa += rec; sim.abertas = sim.abertas.filter((q) => q !== p);
+      sim.hist.unshift({ par: p.par, tEnt: p.tEnt, quando, entrada: p.entrada, saida: preco, ret: rec / p.custo - 1, lucro: rec - p.custo, motivo: motivo + (recup ? " (recuperado)" : "") });
+      sim.hist = sim.hist.slice(0, 300); sim.nOps++; if (rec > p.custo) sim.nWin++;
+    };
+    const valorEm = (k0) => { let v = sim.caixa; for (const p of sim.abertas) { const P = D[p.par]; const k = P ? P.idx.get(k0) : undefined; v += p.valor * ((k !== undefined ? P.d.c[k] : sim.px[p.par]) / p.entrada); } return v; };
+    for (let T = tMin; T <= tMax; T += HORA) {
+      const recup = T + 2 * HORA < agora; // vela antiga: o PC estava desligado
+      for (const par of ok) {
+        const { d, c, idx, sig } = D[par], k = idx.get(T); if (k === undefined || k > c || T < ini[par]) continue;
+        // saídas na vela k
+        for (const p of sim.abertas.filter((q) => q.par === par)) {
+          const k0 = idx.get(p.tEnt); if (k0 === undefined) { fechar(p, d.c[k], "perdi o rastro, saí a mercado", T + HORA, recup); continue; }
+          if (k < k0) continue;
+          if (g.s && d.l[k] <= p.entrada * (1 - g.s)) fechar(p, Math.min(d.o[k], p.entrada * (1 - g.s)), "stop", T + HORA, recup);
+          else if (g.tp && d.h[k] >= p.entrada * (1 + g.tp)) fechar(p, Math.max(d.o[k], p.entrada * (1 + g.tp)), "alvo", T + HORA, recup);
+          else if (k >= k0 + g.H - 1) fechar(p, d.c[k], "tempo", T + HORA, recup);
         }
-        if (saiu) { const rec = p.valor * (saiu.preco / p.entrada) * (1 - FE); sim.caixa += rec; sim.abertas = sim.abertas.filter((q) => q !== p); sim.hist.unshift({ par, tEnt: p.tEnt, quando: agora, entrada: p.entrada, saida: saiu.preco, ret: rec / p.custo - 1, lucro: rec - p.custo, motivo: saiu.motivo }); sim.hist = sim.hist.slice(0, 300); sim.nOps++; if (rec > p.custo) sim.nWin++; }
+        // entrada: sinal na vela k, compra na abertura da vela seguinte
+        sim.visto[par] = T;
+        if (k >= AQUEC && k + 1 < d.t.length && !sim.abertas.some((q) => q.par === par) && sim.abertas.length < sim.K && sig(k)) {
+          const tot = valorEm(T), custo = Math.min(sim.caixa, sim.frac * tot);
+          if (custo > 1) { sim.caixa -= custo; sim.abertas.push({ par, tEnt: d.t[k + 1], entrada: d.o[k + 1], custo, valor: custo * (1 - FE), quando: recup ? d.t[k + 1] : agora, recuperado: recup }); }
+        }
       }
-      // entrada
-      if (c >= 800 && forma && (sim.visto[par] || 0) < d.t[c] && !sim.abertas.some((q) => q.par === par)) {
-        sim.visto[par] = d.t[c];
-        if (sinal(g, x)(c) && sim.abertas.length < sim.K) { const tot = simValor(), custo = Math.min(sim.caixa, sim.frac * tot); if (custo > 1) { sim.caixa -= custo; sim.abertas.push({ par, tEnt: d.t[n - 1], entrada: d.o[n - 1], custo, valor: custo * (1 - FE), quando: agora }); } }
+      if (recup && (!sim.pts.length || T + HORA - sim.pts[sim.pts.length - 1][0] >= HORA)) sim.pts.push([T + HORA, valorEm(T)]);
+    }
+    // vela que ainda está se formando: stop/alvo podem disparar no meio dela
+    for (const par of ok) {
+      const { d, n, c } = D[par]; if (c === n - 1) continue;
+      for (const p of sim.abertas.filter((q) => q.par === par && q.tEnt <= d.t[n - 1])) {
+        if (g.s && d.l[n - 1] <= p.entrada * (1 - g.s)) fechar(p, Math.min(d.o[n - 1], p.entrada * (1 - g.s)), "stop", agora, false);
+        else if (g.tp && d.h[n - 1] >= p.entrada * (1 + g.tp)) fechar(p, Math.max(d.o[n - 1], p.entrada * (1 + g.tp)), "alvo", agora, false);
       }
     }
+    sim.pares = sim.pares || {}; for (const par of ok) { const { d, c, sig } = D[par]; sim.pares[par] = { preco: d.c[d.c.length - 1], sinal: c >= AQUEC ? !!sig(c) : false, em: agora }; }
+    if (horasPerdidas > 3) { sim.recuperos = (sim.recuperos || []).concat([{ em: agora, de: tMin, ate: tMax + HORA, horas: horasPerdidas, ops: sim.nOps - rec0 }]).slice(-20); log(`Recuperei ${horasPerdidas} horas em que o PC estava desligado (${sim.nOps - rec0} operações fechadas).`); }
     const v = simValor(); sim.ultimo = agora; if (!sim.pts.length || agora - sim.pts[sim.pts.length - 1][0] > 5 * 60e3) { sim.pts.push([agora, v]); if (sim.pts.length > 3000) sim.pts = sim.pts.filter((_, i) => i % 2 === 0); }
     simSalvar();
   } catch (e) { sim.erro = e.message; }
